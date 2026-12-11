@@ -1185,7 +1185,8 @@ async function alterarReservaNumeroNfceRemoto(action, reserva, motivo = "") {
       numero: Number(reserva.numero),
       token: String(reserva.token),
       motivo: String(motivo || "")
-    })
+    }),
+    signal: AbortSignal.timeout(30000)
   });
 }
 
@@ -1262,6 +1263,16 @@ async function obterNumeroNfceSeguro({ minimo = 0, vendaId = "", token = "" } = 
       throw new Error("Numeração fiscal segura indisponível: API_BELA_SHEETS não configurada.");
     }
 
+    const locais = await listarNotasLocal();
+    for (const nota of locais) {
+      if (nota.status !== "rejeitada" || !nota.reservaNfce?.token || !nota.sefaz?.cStatProtocolo || cStatConsomeNumeroNfce(nota.sefaz.cStat) || nota.reservaNfce.resolvidaEm) continue;
+      const finalizacao = await finalizarReservaAposRetornoSefaz(nota.reservaNfce, nota.sefaz);
+      if (finalizacao.ok) {
+        nota.reservaNfce.finalizacaoPendente = false;
+        nota.reservaNfce.resolvidaEm = new Date().toISOString();
+        await salvarNota(nota);
+      }
+    }
     const reservado = await reservarNumeroNfceRemoto({ minimo, vendaId, token });
 
     console.log(
@@ -1275,6 +1286,20 @@ async function obterNumeroNfceSeguro({ minimo = 0, vendaId = "", token = "" } = 
 
 function cStatConsomeNumeroNfce(cStat = "") {
   return ["100", "110", "301", "302", "204", "539"].includes(String(cStat || "").trim());
+}
+
+async function liberarReservaComRetryNfce(reserva, motivo) {
+  let ultimoErro;
+  for (let tentativa = 1; tentativa <= 3; tentativa++) {
+    try {
+      return await liberarNumeroNfceRemoto(reserva, motivo);
+    } catch (e) {
+      ultimoErro = e;
+      console.warn(`[NFC-e] Liberação ${reserva.numero}, tentativa ${tentativa}: ${e.message}`);
+      if (tentativa < 3) await new Promise(resolve => setTimeout(resolve, tentativa * 1000));
+    }
+  }
+  throw ultimoErro;
 }
 
 async function finalizarReservaAposRetornoSefaz(reserva, retorno = {}) {
@@ -1338,7 +1363,10 @@ async function finalizarReservaAposRetornoSefaz(reserva, retorno = {}) {
     }
 
     if (retorno.transmitido && cStat) {
-      await liberarNumeroNfceRemoto(reserva, `Rejeição SEFAZ cStat ${cStat}: ${motivo}`);
+      if (!retorno.cStatProtocolo || ["100","103","104","105","106","108","109","128","217","999"].includes(cStat)) {
+        throw new Error("Resultado individual não conclusivo para liberação.");
+      }
+      await liberarReservaComRetryNfce(reserva, `Rejeição SEFAZ cStat ${cStat}: ${motivo}`);
       console.log(`[NFC-e] Número ${reserva.numero} liberado após rejeição da SEFAZ.`);
       return { ok: true, alterado: true, metodo: "liberarNumeroNfce" };
     }
@@ -1473,7 +1501,7 @@ async function renumerarNotaSeNumeroOcupadoOuDuplicidade(nota) {
   return true;
 }
 
-async function salvarXmlNfceRemoto(nota, xml) {
+async function salvarXmlNfceRemoto(nota, xml, timeoutMs = 60000) {
   if (!API_BELA_SHEETS) throw new Error("API_BELA_SHEETS não configurada");
 
   const payload = {
@@ -1505,7 +1533,8 @@ async function salvarXmlNfceRemoto(nota, xml) {
   return await fetchJson(API_BELA_SHEETS, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(timeoutMs)
   });
 }
 
@@ -2672,7 +2701,8 @@ async function concluirMonitoramentoNfceSefaz(nota, reserva, consulta) {
 
   const reservaEfetiva = reserva || nota.reservaNfce || null;
   if (reservaEfetiva?.token) {
-    await finalizarReservaAposRetornoSefaz(reservaEfetiva, retorno);
+    const finalizacao = await finalizarReservaAposRetornoSefaz(reservaEfetiva, retorno);
+    if (!finalizacao.ok) throw new Error("Resultado fiscal salvo; finalização da reserva ainda pendente.");
   } else {
     console.warn(`[SEFAZ] NFC-e ${nota.numero}: resultado concluído, mas não foi encontrada a reserva persistida para finalizar.`);
   }
@@ -2806,7 +2836,8 @@ async function salvarRetornoSefazLocal(nota, retornoSefaz) {
     chNFe: retornoSefaz.chNFe || "",
     dhRecbto: retornoSefaz.dhRecbto || "",
     httpStatus: retornoSefaz.httpStatus || "",
-    atualizadoEm: new Date().toISOString()
+    atualizadoEm: new Date().toISOString(),
+    cStatProtocolo: retornoSefaz.cStatProtocolo || ""
   };
 
   if (retornoSefaz.autorizado) {
@@ -3449,7 +3480,7 @@ app.post("/nfce/:id/enviar-sefaz", async (req, res) => {
 
     try {
       if (API_BELA_SHEETS) {
-        await salvarXmlNfceRemoto(nota, assinatura.xml);
+        await salvarXmlNfceRemoto(nota, assinatura.xml, 20000);
       }
     } catch (e) {
       console.warn("⚠ não foi possível atualizar o XML de reenvio no Apps Script:", e.message);
@@ -3465,6 +3496,10 @@ app.post("/nfce/:id/enviar-sefaz", async (req, res) => {
       });
     }
 
+    const idadeReenvioMs = Date.now() - Date.parse(nota.dataEmissaoIso);
+    if (!Number.isFinite(idadeReenvioMs) || idadeReenvioMs < 0 || idadeReenvioMs > 120000) {
+      throw new Error("Data-hora fiscal fora da margem de segurança. Reenvio não transmitido.");
+    }
     const retornoSefaz = await transmitirNfceSefaz(nota, assinatura.xml);
     await salvarRetornoSefazLocal(nota, retornoSefaz);
 
@@ -3549,6 +3584,7 @@ app.post("/nfce/emitir", async (req, res) => {
     nota.pdf_url = `${BASE_URL}/nfce/${encodeURIComponent(id)}/pdf`;
     nota.xml_url = `${BASE_URL}/nfce/${encodeURIComponent(id)}/xml`;
 
+    const inicioPreparacaoFiscal = Date.now();
     const xmlOriginal = gerarXML(nota);
     const assinatura = tentarAssinarXmlNFe(xmlOriginal);
     const xml = assinatura.xml;
@@ -3565,7 +3601,7 @@ app.post("/nfce/emitir", async (req, res) => {
 
     try {
       if (!API_BELA_SHEETS) throw new Error("API_BELA_SHEETS não configurada");
-      await salvarXmlNfceRemoto(nota, xml);
+      await salvarXmlNfceRemoto(nota, xml, 20000);
       xmlSalvoNoAppsScript = true;
     } catch (e) {
       erroAppsScript = e.message;
@@ -3625,6 +3661,11 @@ app.post("/nfce/emitir", async (req, res) => {
       });
     }
 
+    const idadeEmissaoMs = Date.now() - Date.parse(nota.dataEmissaoIso);
+    console.log(`[NFC-e] Preparação ${Date.now() - inicioPreparacaoFiscal} ms | idade emissão ${idadeEmissaoMs} ms`);
+    if (!Number.isFinite(idadeEmissaoMs) || idadeEmissaoMs < 0 || idadeEmissaoMs > 120000) {
+      throw new Error("Data-hora fiscal fora da margem de segurança. XML não transmitido; tente emitir novamente.");
+    }
     console.log(`→ Enviando NFC-e ${nota.numero} série ${nota.serie} para a SEFAZ...`);
     transmissaoIniciada = true;
 
@@ -3710,14 +3751,15 @@ app.post("/nfce/emitir", async (req, res) => {
     }
 
     const notaAtualizada = await salvarRetornoSefazLocal(nota, retornoSefaz);
-    await finalizarReservaAposRetornoSefaz(reservaNumero, retornoSefaz);
+    const resultadoReserva = await finalizarReservaAposRetornoSefaz(reservaNumero, retornoSefaz);
     notaAtualizada.sefaz = Object.assign({}, notaAtualizada.sefaz || {}, {
       aguardandoConsulta: false,
       resultadoIncerto: false,
       consultaAutomatica: false
     });
     notaAtualizada.reservaNfce = Object.assign({}, notaAtualizada.reservaNfce || {}, {
-      resolvidaEm: new Date().toISOString()
+      resolvidaEm: resultadoReserva.ok ? new Date().toISOString() : null,
+      finalizacaoPendente: !resultadoReserva.ok
     });
     await salvarNota(notaAtualizada);
     reservaNumero = null;
@@ -3764,7 +3806,8 @@ app.post("/nfce/emitir", async (req, res) => {
         pendente_habilitacao: !!retornoSefaz.pendente_habilitacao,
         pendente_configuracao: !!retornoSefaz.pendente_configuracao,
         numero_consumido: !!(retornoSefaz.autorizado || cStatConsomeNumeroNfce(retornoSefaz.cStat)),
-        numero_liberado: !!(retornoSefaz.transmitido && retornoSefaz.cStat && !cStatConsomeNumeroNfce(retornoSefaz.cStat))
+        reserva_finalizacao_pendente: !resultadoReserva.ok,
+        numero_liberado: resultadoReserva.ok && resultadoReserva.metodo === "liberarNumeroNfce"
       }
     });
   } catch (e) {
