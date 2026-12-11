@@ -1658,7 +1658,7 @@ function prepararItemReemissao(item = {}) {
   };
 }
 
-function montarPayloadReemissaoVenda(venda = {}, vendaId = "") {
+function montarPayloadReemissaoVenda(venda = {}, vendaId = "", notasAnteriores = []) {
   const itensOriginais = Array.isArray(venda.itens) ? venda.itens : [];
 
   if (!itensOriginais.length) {
@@ -1673,16 +1673,26 @@ function montarPayloadReemissaoVenda(venda = {}, vendaId = "") {
     `[NFC-e] Reemissão reconstruída: ${itens.length} item(ns) | total itens R$ ${totalItens.toFixed(2)} | total venda R$ ${totalVenda.toFixed(2)}`
   );
 
+  const idVenda = String(venda.vendaId || venda.id || vendaId);
+  const tipo = venda.forma_pagamento || venda.formaPagamento || venda.pagamento?.tipo || "DINHEIRO";
+  const pagamento = { tipo, valor: totalVenda };
+  if (["DIVIDIDO", "PAGAMENTO DIVIDIDO"].includes(normalizarFormaPagamentoTexto(tipo))) {
+    const totalCentavos = Math.round(totalVenda * 100);
+    const candidatos = [venda, ...notasAnteriores.filter(n => n && String(n.vendaId || n.id || "") === idVenda && Math.round(Number(n.total) * 100) === totalCentavos)];
+    const validos = candidatos.map(extrairDetalhesPagamentoDividido).filter(lista => lista.length >= 2 && lista.every(p => Number.isFinite(p.valor) && p.valor > 0) && lista.reduce((s, p) => s + Math.round(p.valor * 100), 0) === totalCentavos);
+    if (!validos.length) throw new Error("Pagamento dividido: valores originais indisponíveis. Confira a venda no caixa antes de emitir novamente.");
+    const assinatura = lista => JSON.stringify(lista.map(p => [mapearFormaPagamentoFiscal(p.tipo), Math.round(p.valor * 100)]).sort((a,b) => a[0].localeCompare(b[0]) || a[1]-b[1]));
+    if (validos.some(lista => assinatura(lista) !== assinatura(validos[0]))) throw new Error("Pagamento dividido: registros originais divergentes. Confira os valores antes de emitir.");
+    pagamento.detalhes = validos[0];
+    console.log(`[NFC-e] Reemissão: ${pagamento.detalhes.length} pagamentos originais recuperados.`);
+  }
   return {
-    vendaId: String(venda.vendaId || venda.id || vendaId),
+    vendaId: idVenda,
     dataVenda: venda.dataVenda || venda.data || new Date().toISOString(),
     cliente: venda.cliente || "CONSUMIDOR NAO IDENTIFICADO",
     itens,
     total: totalVenda,
-    pagamento: {
-      tipo: venda.forma_pagamento || venda.formaPagamento || "DINHEIRO",
-      valor: totalVenda
-    }
+    pagamento
   };
 }
 
@@ -1717,11 +1727,12 @@ function notaLocalSemTransmissaoPodeSerRecriada(nota = {}) {
   ].includes(status) && !transmitida;
 }
 
-async function recriarEEmitirNfcePorVenda(vendaId) {
+async function recriarEEmitirNfcePorVenda(vendaId, notaAnterior = null) {
   const venda = await getVendaRemota(vendaId);
   if (!venda) return null;
 
-  const payload = montarPayloadReemissaoVenda(venda, vendaId);
+  const notaLocal = await lerNotaLocal(vendaId);
+  const payload = montarPayloadReemissaoVenda(venda, vendaId, [notaAnterior, notaLocal]);
   const resposta = await fetch(`${BASE_URL}/nfce/emitir`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -3419,7 +3430,7 @@ app.post("/nfce/:id/enviar-sefaz", async (req, res) => {
         `Recriando pela venda ${vendaId} com o próximo número disponível.`
       );
 
-      const recriacao = await recriarEEmitirNfcePorVenda(vendaId);
+      const recriacao = await recriarEEmitirNfcePorVenda(vendaId, nota);
       if (recriacao) {
         recriacao.dados.tentativa_local_descartada = true;
         recriacao.dados.id_tentativa_anterior = String(req.params.id);
@@ -3451,7 +3462,7 @@ app.post("/nfce/:id/enviar-sefaz", async (req, res) => {
         `[NFC-e] Número ${nota.numero} já está ocupado/duplicado. ` +
         `Recriando a venda ${vendaId} pelo fluxo de numeração disponível.`
       );
-      const recriacao = await recriarEEmitirNfcePorVenda(vendaId);
+      const recriacao = await recriarEEmitirNfcePorVenda(vendaId, nota);
       if (recriacao) {
         recriacao.dados.renumerada = true;
         recriacao.dados.numeroAnterior = nota.numero;
